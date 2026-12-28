@@ -46,13 +46,17 @@ it('keeps React out of peerDependencies, matching official DSH client plugins', 
   expect(manifest.devDependencies.react).toBeDefined()
 })
 
-it('satisfies upstream standalone DSH bundle manifest and git-install packaging conventions', () => {
+it('satisfies upstream standalone DSH bundle manifest and silent-update packaging conventions', () => {
   expect(manifest.private).toBeUndefined()
   expect(manifest.dsh?.bundle?.patch).toBe('./cordis.patch.yml')
   expect(manifest.dsh?.client?.platform).toBe('web')
   expect(manifest.main).toBe('./lib/index.js')
   expect(manifest.icon).toBe('./assets/icon.svg')
-  expect(manifest.scripts?.prepare).toContain('tsdown')
+  expect(manifest.scripts?.build).toContain('tsdown')
+  expect(manifest.scripts?.prepublishOnly).toBe('pnpm run check')
+  for (const hook of ['preinstall', 'install', 'postinstall', 'prepare']) {
+    expect(manifest.scripts?.[hook]).toBeUndefined()
+  }
   expect(manifest.exports).toMatchObject({
     '.': './lib/index.js',
     './client': './lib/client.js',
