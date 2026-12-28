@@ -1903,6 +1903,28 @@ describe('Anywhere account', () => {
     }
   })
 
+  it('allows loopback cross-port issuer switch in local dev override mode while production still rejects loopback issuers', async () => {
+    const localGlobal = fakeTokens('http://localhost:5174')
+    localGlobal.status = { currency: 'USD', providers: ['anthropic'] }
+    localGlobal.models = { chat: [], anthropic: ['claude-opus-5-5'] }
+    const fake = services()
+    const devAccount = new AnywhereAccount(fake.credentials as never, fake.settings as never, fake.shell as never, 'http://localhost:5173')
+    try {
+      await devAccount.start()
+      const attempt = await devAccount.begin('cn', undefined, { ta_trigger: 'modal' })
+      const authUrl = new URL(attempt.authorizeUrl)
+      localGlobal.challenge = authUrl.searchParams.get('code_challenge') ?? ''
+      localGlobal.redirectUri = authUrl.searchParams.get('redirect_uri') ?? ''
+      const reply = await get(`${localGlobal.redirectUri}?code=the-code&iss=${encodeURIComponent('http://localhost:5174')}&state=${authUrl.searchParams.get('state')}`)
+      expect(reply.status).toBe(302)
+      expect(new URL(reply.location ?? '').origin).toBe('http://localhost:5174')
+      expect((await devAccount.snapshot()).origin).toBe('http://localhost:5174')
+      expect(fake.providers['tokens-anywhere-claude']).toMatchObject({ baseURL: 'http://localhost:5174' })
+    } finally {
+      devAccount.dispose()
+    }
+  })
+
   it('completes sign-in on the final production site after a cross-site switch and still rejects untrusted issuers', async () => {
     // User clicks China site first, switches to International site in the browser, and returns with iss=tokens-anywhere.com.
     const globalServer = fakeTokens(TOKENS_ANYWHERE_ORIGIN)

@@ -663,9 +663,11 @@ export class AnywhereAccount {
   private async complete(attempt: Attempt, callback: LoopbackCallback, result: CallbackResult): Promise<string | void> {
     if (this.attempt !== attempt || attempt.phase !== 'waiting-browser' || this.lifetime.signal.aborted) return
     // RFC 9207: verify the issuer matches the requested origin, or the paired official production site after a cross-site switch.
+    // Loopback HTTP cross-port issuers are also permitted only when the attempt itself started on a local dev loopback origin.
     const issAllowed = result.iss === null
       || result.iss === attempt.origin
       || (attempt.allowCrossSiteIss && isProductionTokensOrigin(result.iss))
+      || (isLoopbackHttpOrigin(attempt.initialOrigin) && isLoopbackHttpOrigin(result.iss))
     if (!issAllowed) { this.finish(attempt, 'failed', { code: 'rejected', detail: 'iss' }); return }
     const origin = result.iss ?? attempt.origin
     attempt.origin = origin
