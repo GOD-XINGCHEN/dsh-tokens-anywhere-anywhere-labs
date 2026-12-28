@@ -2023,6 +2023,7 @@ describe('Anywhere account', () => {
       })
       const prodUrl = new URL(prodAttempt.authorizeUrl)
       expect(prodUrl.searchParams.get('client_id')).toBe('dsh')
+      expect(prodUrl.searchParams.get('ta_attempt')).toBe('att-42')
       expect(prodUrl.searchParams.get('ta_attempt_id')).toBe('att-42')
       expect(prodUrl.searchParams.get('ta_batch')).toBe('202612_batch1')
       expect(prodUrl.searchParams.get('ta_bonus_sig')).toBe('v1.payload.sig')
@@ -2040,8 +2041,46 @@ describe('Anywhere account', () => {
         status: 'succeeded',
       })
 
-      // Custom origin never receives attribution params
+      // Canonical ta_attempt alone is propagated to authorizeUrl and reportSignInOutcome
       await account.signOut()
+      fake.shell.reportSignInOutcome.mockClear()
+      const canonicalAttempt = await account.begin('cn', undefined, {
+        ta_attempt: 'att-canonical-99',
+        ta_batch: '202612_batch1',
+      })
+      const canonicalUrl = new URL(canonicalAttempt.authorizeUrl)
+      expect(canonicalUrl.searchParams.get('ta_attempt')).toBe('att-canonical-99')
+      expect(canonicalUrl.searchParams.has('ta_attempt_id')).toBe(false)
+      cnServer.challenge = canonicalUrl.searchParams.get('code_challenge') ?? ''
+      cnServer.redirectUri = canonicalUrl.searchParams.get('redirect_uri') ?? ''
+      await get(`${cnServer.redirectUri}?code=the-code&iss=${encodeURIComponent(TOKENS_ANYWHERE_CN_ORIGIN)}&state=${canonicalUrl.searchParams.get('state')}`)
+      expect(fake.shell.reportSignInOutcome).toHaveBeenCalledWith({
+        attemptId: 'att-canonical-99',
+        initialOrigin: TOKENS_ANYWHERE_CN_ORIGIN,
+        finalOrigin: TOKENS_ANYWHERE_CN_ORIGIN,
+        status: 'succeeded',
+      })
+
+      // When both ta_attempt and legacy ta_attempt_id are passed, canonical ta_attempt wins for outcome tracking
+      await account.signOut()
+      fake.shell.reportSignInOutcome.mockClear()
+      const bothAttempt = await account.begin('cn', undefined, {
+        ta_attempt: 'att-primary',
+        ta_attempt_id: 'att-legacy',
+      })
+      const bothUrl = new URL(bothAttempt.authorizeUrl)
+      expect(bothUrl.searchParams.get('ta_attempt')).toBe('att-primary')
+      expect(bothUrl.searchParams.get('ta_attempt_id')).toBe('att-legacy')
+      account.cancel(bothAttempt.id)
+      expect(fake.shell.reportSignInOutcome).toHaveBeenCalledWith({
+        attemptId: 'att-primary',
+        initialOrigin: TOKENS_ANYWHERE_CN_ORIGIN,
+        finalOrigin: TOKENS_ANYWHERE_CN_ORIGIN,
+        status: 'cancelled',
+        errorCode: 'cancelled',
+      })
+
+      // Custom origin never receives attribution params
       const customAttempt = await account.begin(undefined, 'https://custom.tokens.example', {
         ta_batch: '202612_batch1',
         ta_bonus_sig: 'v1.should.not.leak',

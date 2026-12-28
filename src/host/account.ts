@@ -557,7 +557,10 @@ export class AnywhereAccount {
     const { origin, allowCrossSiteIss } = await this.resolveSignInOrigin(edition, customOrigin)
     const allowExtraParams = isProductionTokensOrigin(origin) || (this.singleOrigin && isLoopbackHttpOrigin(origin))
     const extraParams = allowExtraParams ? sanitizeAuthorizeParams(authorizeParams) : undefined
-    const trackingId = extraParams?.ta_attempt_id
+    const trackingId = extraParams?.ta_attempt ?? extraParams?.ta_attempt_id
+    const authorizeExtraParams = extraParams !== undefined && trackingId !== undefined && extraParams.ta_attempt === undefined
+      ? { ta_attempt: trackingId, ...extraParams }
+      : extraParams
     const stayInBrowser = extraParams?.ta_trigger === 'modal'
     const current = this.attempt
     if (current?.phase === 'waiting-browser' && current.origin === origin && current.allowCrossSiteIss === allowCrossSiteIss
@@ -593,7 +596,7 @@ export class AnywhereAccount {
     attempt.callback = callback
     attempt.authorizeUrl = tokensAuthorizeUrl(origin, {
       redirectUri: callback.redirectUri, state: callback.state, challenge: callback.challenge,
-      ...(extraParams === undefined ? {} : { extraParams }),
+      ...(authorizeExtraParams === undefined ? {} : { extraParams: authorizeExtraParams }),
     })
     attempt.timer = setTimeout(() => {
       if (attempt.phase === 'waiting-browser') this.finish(attempt, 'expired', { code: 'expired' })
