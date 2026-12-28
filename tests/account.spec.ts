@@ -1847,6 +1847,84 @@ describe('Anywhere account', () => {
     }
   })
 
+  it('keeps browser focused and serves a tokenized loopback /focus endpoint on modal-initiated sign-in while auto-configuring providers', async () => {
+    const server = fakeTokens(TOKENS_ANYWHERE_CN_ORIGIN)
+    server.status = { currency: 'CNY', providers: ['deepseek'] }
+    server.models = { chat: ['deepseek-v4-pro'], anthropic: [] }
+    const fake = services()
+    const account = new AnywhereAccount(fake.credentials as never, fake.settings as never, fake.shell as never, TOKENS_ANYWHERE_ORIGIN)
+    try {
+      await account.start()
+      const modalAttempt = await account.begin('cn', undefined, {
+        ta_trigger: 'modal',
+        ta_batch: 'batch_modal',
+        ta_group: 'grp_modal',
+        ta_redeem_code: 'dsh_r_1234567890abcdef',
+      })
+      const authUrl = new URL(modalAttempt.authorizeUrl)
+      expect(authUrl.origin).toBe(TOKENS_ANYWHERE_CN_ORIGIN)
+      expect(authUrl.searchParams.get('ta_trigger')).toBe('modal')
+      expect(authUrl.searchParams.get('ta_redeem_code')).toBe('dsh_r_1234567890abcdef')
+
+      server.challenge = authUrl.searchParams.get('code_challenge') ?? ''
+      server.redirectUri = authUrl.searchParams.get('redirect_uri') ?? ''
+      const reply = await get(`${server.redirectUri}?code=the-code&iss=${encodeURIComponent(TOKENS_ANYWHERE_CN_ORIGIN)}&state=${authUrl.searchParams.get('state')}`)
+      expect(reply.status).toBe(302)
+      const redirectTarget = new URL(reply.location ?? '')
+      expect(redirectTarget.origin).toBe(TOKENS_ANYWHERE_CN_ORIGIN)
+      expect(redirectTarget.pathname).toBe('/console/')
+      const focusHref = redirectTarget.searchParams.get('dsh_focus') ?? ''
+      const focusUrl = new URL(focusHref)
+      expect(focusUrl.protocol).toBe('http:')
+      expect(focusUrl.hostname).toBe('127.0.0.1')
+      expect(focusUrl.pathname).toBe('/focus')
+      expect(focusUrl.searchParams.get('t')?.length).toBeGreaterThanOrEqual(32)
+
+      // Initial completion does not steal focus from the browser, while providers and account are already configured.
+      expect(fake.shell.closeLogin).toHaveBeenCalledWith(false)
+      expect(fake.providers['tokens-anywhere-deepseek']).toMatchObject({ baseURL: `${TOKENS_ANYWHERE_CN_ORIGIN}/v1` })
+      expect((await account.snapshot()).account).toBeDefined()
+
+      // Replay on /oauth/callback is rejected once the callback has been consumed.
+      const replay = await get(`${server.redirectUri}?code=the-code&iss=${encodeURIComponent(TOKENS_ANYWHERE_CN_ORIGIN)}&state=${authUrl.searchParams.get('state')}`)
+      expect(replay.status).toBe(410)
+
+      // Wrong token on /focus is rejected without focusing DSH.
+      const badToken = await get(`${focusUrl.origin}/focus?t=wrong-token`)
+      expect(badToken.status).toBe(403)
+      expect(fake.shell.closeLogin).not.toHaveBeenCalledWith(true)
+
+      // Valid /focus returns 204 No Content and brings this exact DSH window forward.
+      const focusReply = await get(focusHref)
+      expect(focusReply.status).toBe(204)
+      expect(fake.shell.closeLogin).toHaveBeenCalledWith(true)
+    } finally {
+      account.dispose()
+    }
+  })
+
+  it('allows loopback cross-port issuer switch in local dev override mode while production still rejects loopback issuers', async () => {
+    const localGlobal = fakeTokens('http://localhost:5174')
+    localGlobal.status = { currency: 'USD', providers: ['anthropic'] }
+    localGlobal.models = { chat: [], anthropic: ['claude-opus-5-5'] }
+    const fake = services()
+    const devAccount = new AnywhereAccount(fake.credentials as never, fake.settings as never, fake.shell as never, 'http://localhost:5173')
+    try {
+      await devAccount.start()
+      const attempt = await devAccount.begin('cn', undefined, { ta_trigger: 'modal' })
+      const authUrl = new URL(attempt.authorizeUrl)
+      localGlobal.challenge = authUrl.searchParams.get('code_challenge') ?? ''
+      localGlobal.redirectUri = authUrl.searchParams.get('redirect_uri') ?? ''
+      const reply = await get(`${localGlobal.redirectUri}?code=the-code&iss=${encodeURIComponent('http://localhost:5174')}&state=${authUrl.searchParams.get('state')}`)
+      expect(reply.status).toBe(302)
+      expect(new URL(reply.location ?? '').origin).toBe('http://localhost:5174')
+      expect((await devAccount.snapshot()).origin).toBe('http://localhost:5174')
+      expect(fake.providers['tokens-anywhere-claude']).toMatchObject({ baseURL: 'http://localhost:5174' })
+    } finally {
+      devAccount.dispose()
+    }
+  })
+
   it('completes sign-in on the final production site after a cross-site switch and still rejects untrusted issuers', async () => {
     // User clicks China site first, switches to International site in the browser, and returns with iss=tokens-anywhere.com.
     const globalServer = fakeTokens(TOKENS_ANYWHERE_ORIGIN)
@@ -1945,6 +2023,7 @@ describe('Anywhere account', () => {
       })
       const prodUrl = new URL(prodAttempt.authorizeUrl)
       expect(prodUrl.searchParams.get('client_id')).toBe('dsh')
+      expect(prodUrl.searchParams.get('ta_attempt')).toBe('att-42')
       expect(prodUrl.searchParams.get('ta_attempt_id')).toBe('att-42')
       expect(prodUrl.searchParams.get('ta_batch')).toBe('202612_batch1')
       expect(prodUrl.searchParams.get('ta_bonus_sig')).toBe('v1.payload.sig')
@@ -1962,8 +2041,46 @@ describe('Anywhere account', () => {
         status: 'succeeded',
       })
 
-      // Custom origin never receives attribution params
+      // Canonical ta_attempt alone is propagated to authorizeUrl and reportSignInOutcome
       await account.signOut()
+      fake.shell.reportSignInOutcome.mockClear()
+      const canonicalAttempt = await account.begin('cn', undefined, {
+        ta_attempt: 'att-canonical-99',
+        ta_batch: '202612_batch1',
+      })
+      const canonicalUrl = new URL(canonicalAttempt.authorizeUrl)
+      expect(canonicalUrl.searchParams.get('ta_attempt')).toBe('att-canonical-99')
+      expect(canonicalUrl.searchParams.has('ta_attempt_id')).toBe(false)
+      cnServer.challenge = canonicalUrl.searchParams.get('code_challenge') ?? ''
+      cnServer.redirectUri = canonicalUrl.searchParams.get('redirect_uri') ?? ''
+      await get(`${cnServer.redirectUri}?code=the-code&iss=${encodeURIComponent(TOKENS_ANYWHERE_CN_ORIGIN)}&state=${canonicalUrl.searchParams.get('state')}`)
+      expect(fake.shell.reportSignInOutcome).toHaveBeenCalledWith({
+        attemptId: 'att-canonical-99',
+        initialOrigin: TOKENS_ANYWHERE_CN_ORIGIN,
+        finalOrigin: TOKENS_ANYWHERE_CN_ORIGIN,
+        status: 'succeeded',
+      })
+
+      // When both ta_attempt and legacy ta_attempt_id are passed, canonical ta_attempt wins for outcome tracking
+      await account.signOut()
+      fake.shell.reportSignInOutcome.mockClear()
+      const bothAttempt = await account.begin('cn', undefined, {
+        ta_attempt: 'att-primary',
+        ta_attempt_id: 'att-legacy',
+      })
+      const bothUrl = new URL(bothAttempt.authorizeUrl)
+      expect(bothUrl.searchParams.get('ta_attempt')).toBe('att-primary')
+      expect(bothUrl.searchParams.get('ta_attempt_id')).toBe('att-legacy')
+      account.cancel(bothAttempt.id)
+      expect(fake.shell.reportSignInOutcome).toHaveBeenCalledWith({
+        attemptId: 'att-primary',
+        initialOrigin: TOKENS_ANYWHERE_CN_ORIGIN,
+        finalOrigin: TOKENS_ANYWHERE_CN_ORIGIN,
+        status: 'cancelled',
+        errorCode: 'cancelled',
+      })
+
+      // Custom origin never receives attribution params
       const customAttempt = await account.begin(undefined, 'https://custom.tokens.example', {
         ta_batch: '202612_batch1',
         ta_bonus_sig: 'v1.should.not.leak',

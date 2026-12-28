@@ -67,7 +67,6 @@
   "scripts": {
     "clean": "node scripts/clean.mjs",
     "build": "node scripts/clean.mjs && tsdown && node scripts/verify-client-externals.mjs",
-    "prepare": "node scripts/clean.mjs && tsdown && node scripts/verify-client-externals.mjs",
     "dev": "tsdown --watch",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

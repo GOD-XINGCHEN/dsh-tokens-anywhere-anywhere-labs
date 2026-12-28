@@ -31,6 +31,8 @@ const NO_STORE = { 'cache-control': 'no-store' }
 const ACCOUNT_RECORD = credentialKey('tokens-anywhere', 'account')
 /** The browser part of a sign-in, including signing up and signing in to Agents Anywhere on the way. */
 const ATTEMPT_TIMEOUT_MS = 10 * 60_000
+/** How long the loopback listener stays open for `/focus` after a modal sign-in keeps the browser in the foreground. */
+const FOCUS_WINDOW_MS = 5 * 60_000
 const BALANCE_MAX_AGE_MS = 30_000
 /** Minimum gap between page-enter / window-focus balance refreshes so rapid switches or multiple panes do not spam the server. */
 const FOCUS_BALANCE_COOLDOWN_MS = 5_000
@@ -112,6 +114,7 @@ interface Attempt {
   readonly id: string
   readonly initialOrigin: string
   readonly trackingId?: string
+  readonly stayInBrowser?: boolean
   origin: string
   /** Production two-site sign-ins may finish on either official Tokens Anywhere site after a cross-site switch. */
   readonly allowCrossSiteIss: boolean
@@ -122,6 +125,15 @@ interface Attempt {
   readonly controller: AbortController
   callback?: LoopbackCallback
   timer?: NodeJS.Timeout
+}
+
+function isLoopbackHttpOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin)
+    return parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+  } catch {
+    return false
+  }
 }
 
 function sanitizeAuthorizeParams(raw: unknown): Readonly<Record<string, string>> | undefined {
@@ -156,18 +168,39 @@ export class LoopbackCallback {
   readonly state = base64url(randomBytes(32))
   readonly verifier = base64url(randomBytes(48))
   readonly challenge = base64url(createHash('sha256').update(this.verifier).digest())
+  readonly focusToken = base64url(randomBytes(32))
   private server: Server | undefined
   private port = 0
   private used = false
+  private focusRetained = false
+  private focusTimer: NodeJS.Timeout | undefined
 
   /**
    * @param done - default URL where the browser goes afterwards.
    * @param received - settles the attempt with what came back; may return a final done URL when sign-in finishes on the paired production site.
+   * @param focus - optional loopback focus handler retained after modal sign-in so the webpage can bring this exact Desktop window forward.
    */
-  constructor(private readonly done: string, private readonly received: (result: CallbackResult) => Promise<string | void>) {}
+  constructor(
+    private readonly done: string,
+    private readonly received: (result: CallbackResult) => Promise<string | void>,
+    private readonly focus?: { readonly onFocus: () => void; readonly ttlMs?: number },
+  ) {}
 
   get redirectUri(): string {
     return `http://127.0.0.1:${this.port}/oauth/callback`
+  }
+
+  get focusUrl(): string {
+    return `http://127.0.0.1:${this.port}/focus?t=${this.focusToken}`
+  }
+
+  /** Keep this loopback listener open for `/focus` hits only, up to the focus window TTL. */
+  retainForFocus(): void {
+    if (this.server === undefined || this.focus === undefined || this.focusRetained) return
+    this.focusRetained = true
+    const ttlMs = this.focus.ttlMs ?? FOCUS_WINDOW_MS
+    this.focusTimer = setTimeout(() => { this.close() }, ttlMs)
+    this.focusTimer.unref()
   }
 
   async listen(): Promise<void> {
@@ -184,6 +217,9 @@ export class LoopbackCallback {
 
   /** Stop listening; a callback being answered still gets its answer. */
   close(): void {
+    clearTimeout(this.focusTimer)
+    this.focusTimer = undefined
+    this.focusRetained = false
     const server = this.server
     if (server === undefined) return
     this.server = undefined
@@ -199,11 +235,31 @@ export class LoopbackCallback {
     if (req.headers.host !== `127.0.0.1:${this.port}`) return this.end(res, 403, 'Forbidden')
     if (req.method !== 'GET') return this.end(res, 405, 'Method not allowed')
     const url = new URL(req.url ?? '/', `http://127.0.0.1:${this.port}`)
+    if (url.pathname === '/focus') {
+      if (!this.focusRetained || this.focus === undefined) return this.end(res, 404, 'Not found')
+      const expected = Buffer.from(this.focusToken)
+      const received = Buffer.from(url.searchParams.get('t') ?? '')
+      if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
+        return this.end(res, 403, 'Forbidden')
+      }
+      try {
+        this.focus.onFocus()
+      } catch {
+        // Focus is best-effort; never fail the 204 reply.
+      }
+      res.writeHead(204)
+      res.end()
+      return
+    }
     if (url.pathname !== '/oauth/callback') return this.end(res, 404, 'Not found')
     const expected = Buffer.from(this.state)
     const received = Buffer.from(url.searchParams.get('state') ?? '')
     if (received.length !== expected.length || !timingSafeEqual(received, expected)) return this.end(res, 400, 'This sign-in link is not for this attempt.')
-    if (this.used) { this.leave(res); return }
+    if (this.used) {
+      if (this.focusRetained) return this.end(res, 410, 'Gone')
+      this.leave(res)
+      return
+    }
     this.used = true
     const code = url.searchParams.get('code')
     const iss = url.searchParams.get('iss')
@@ -219,7 +275,7 @@ export class LoopbackCallback {
       res.writeHead(302, { location })
       res.end()
     }
-    this.close()
+    if (!this.focusRetained) this.close()
   }
 
   private end(res: ServerResponse, status: number, message: string): void {
@@ -265,6 +321,7 @@ export interface SidebarPlacement {
 /** Sign-in, tokens, key, models and account state; every change runs in order through one queue. */
 export class AnywhereAccount {
   private attempt: Attempt | undefined
+  private focusCallback: LoopbackCallback | undefined
   private queue: Promise<unknown> = Promise.resolve()
   private access: { readonly token: string; readonly expiresAt: number } | undefined
   private refreshToken: string | undefined
@@ -356,8 +413,14 @@ export class AnywhereAccount {
   dispose(): void {
     this.lifetime.abort()
     clearInterval(this.syncTimer)
+    this.closeFocusCallback()
     this.endAttempt('cancelled')
     this.shell.dispose()
+  }
+
+  private closeFocusCallback(): void {
+    this.focusCallback?.close()
+    this.focusCallback = undefined
   }
 
   private serial<T>(task: () => Promise<T>): Promise<T> {
@@ -492,29 +555,48 @@ export class AnywhereAccount {
     authorizeParams?: Readonly<Record<string, string>>,
   ): Promise<{ id: string; authorizeUrl: string; opened: boolean }> {
     const { origin, allowCrossSiteIss } = await this.resolveSignInOrigin(edition, customOrigin)
-    const extraParams = isProductionTokensOrigin(origin) ? sanitizeAuthorizeParams(authorizeParams) : undefined
-    const trackingId = extraParams?.ta_attempt_id
+    const allowExtraParams = isProductionTokensOrigin(origin) || (this.singleOrigin && isLoopbackHttpOrigin(origin))
+    const extraParams = allowExtraParams ? sanitizeAuthorizeParams(authorizeParams) : undefined
+    const trackingId = extraParams?.ta_attempt ?? extraParams?.ta_attempt_id
+    const authorizeExtraParams = extraParams !== undefined && trackingId !== undefined && extraParams.ta_attempt === undefined
+      ? { ta_attempt: trackingId, ...extraParams }
+      : extraParams
+    const stayInBrowser = extraParams?.ta_trigger === 'modal'
     const current = this.attempt
     if (current?.phase === 'waiting-browser' && current.origin === origin && current.allowCrossSiteIss === allowCrossSiteIss
-      && current.trackingId === trackingId && current.authorizeUrl !== undefined && current.callback !== undefined) {
+      && current.trackingId === trackingId && (current.stayInBrowser === true) === stayInBrowser
+      && current.authorizeUrl !== undefined && current.callback !== undefined) {
       // Asking again for the same site opens the sign-in page again, as the official sign-in does.
       const opened = this.shell.openLogin(current.authorizeUrl, current.callback.redirectUri) === true
       current.openedInWindow = opened && this.shell.opensLoginInWindow
       return { id: current.id, authorizeUrl: current.authorizeUrl, opened }
     }
     if (current !== undefined && (current.phase === 'exchanging' || current.phase === 'configuring')) throw new AnywhereError('busy')
+    this.closeFocusCallback()
     this.endAttempt('cancelled')
     const attempt: Attempt = {
-      id: randomUUID(), initialOrigin: origin, ...(trackingId === undefined ? {} : { trackingId }),
+      id: randomUUID(), initialOrigin: origin,
+      ...(trackingId === undefined ? {} : { trackingId }),
+      ...(stayInBrowser ? { stayInBrowser: true } : {}),
       origin, allowCrossSiteIss, phase: 'waiting-browser', controller: new AbortController(),
     }
-    const callback: LoopbackCallback = new LoopbackCallback(`${origin}/oauth/done/`,
-      (result): Promise<string | void> => this.serial(() => this.complete(attempt, callback, result)))
+    const callback: LoopbackCallback = new LoopbackCallback(
+      `${origin}/oauth/done/`,
+      (result): Promise<string | void> => this.serial(() => this.complete(attempt, callback, result)),
+      stayInBrowser
+        ? {
+            onFocus: () => {
+              this.shell.closeLogin(true)
+              void this.refreshBalanceNow().catch(() => {})
+            },
+          }
+        : undefined,
+    )
     await callback.listen()
     attempt.callback = callback
     attempt.authorizeUrl = tokensAuthorizeUrl(origin, {
       redirectUri: callback.redirectUri, state: callback.state, challenge: callback.challenge,
-      ...(extraParams === undefined ? {} : { extraParams }),
+      ...(authorizeExtraParams === undefined ? {} : { extraParams: authorizeExtraParams }),
     })
     attempt.timer = setTimeout(() => {
       if (attempt.phase === 'waiting-browser') this.finish(attempt, 'expired', { code: 'expired' })
@@ -553,9 +635,17 @@ export class AnywhereAccount {
     if (problem !== undefined) attempt.error = problem
     clearTimeout(attempt.timer)
     attempt.controller.abort()
-    attempt.callback?.close()
+    if (phase === 'succeeded' && attempt.stayInBrowser === true && attempt.callback !== undefined) {
+      this.closeFocusCallback()
+      attempt.callback.retainForFocus()
+      this.focusCallback = attempt.callback
+    } else {
+      attempt.callback?.close()
+    }
     // The page shows the outcome; a cancelled attempt was the user's own doing.
-    this.shell.closeLogin(phase !== 'cancelled')
+    // Modal-initiated sign-ins keep the browser focused so Onboarding / bonus redemption completes there.
+    const focusDesktop = phase !== 'cancelled' && !(phase === 'succeeded' && attempt.stayInBrowser === true)
+    this.shell.closeLogin(focusDesktop)
     if (phase === 'succeeded' || phase === 'failed' || phase === 'cancelled' || phase === 'expired') {
       this.shell.reportSignInOutcome?.({
         attemptId: attempt.trackingId ?? attempt.id,
@@ -576,9 +666,11 @@ export class AnywhereAccount {
   private async complete(attempt: Attempt, callback: LoopbackCallback, result: CallbackResult): Promise<string | void> {
     if (this.attempt !== attempt || attempt.phase !== 'waiting-browser' || this.lifetime.signal.aborted) return
     // RFC 9207: verify the issuer matches the requested origin, or the paired official production site after a cross-site switch.
+    // Loopback HTTP cross-port issuers are also permitted only when the attempt itself started on a local dev loopback origin.
     const issAllowed = result.iss === null
       || result.iss === attempt.origin
       || (attempt.allowCrossSiteIss && isProductionTokensOrigin(result.iss))
+      || (isLoopbackHttpOrigin(attempt.initialOrigin) && isLoopbackHttpOrigin(result.iss))
     if (!issAllowed) { this.finish(attempt, 'failed', { code: 'rejected', detail: 'iss' }); return }
     const origin = result.iss ?? attempt.origin
     attempt.origin = origin
@@ -637,6 +729,11 @@ export class AnywhereAccount {
       this.finish(attempt, 'succeeded')
       this.schedule()
       void this.refreshBalance(record)
+      if (attempt.stayInBrowser) {
+        const consoleUrl = new URL('/console/', origin)
+        consoleUrl.searchParams.set('dsh_focus', callback.focusUrl)
+        return consoleUrl.href
+      }
       return doneUrl
     } catch (error) {
       if (!(error instanceof AnywhereError)) console.error('[tokens-anywhere] Anywhere sign-in failed', error)
@@ -1039,6 +1136,7 @@ export class AnywhereAccount {
   /** Sign out: end the grant at Tokens Anywhere, which deletes its key, then forget everything here. */
   signOut(): Promise<void> {
     return this.serial(async () => {
+      this.closeFocusCallback()
       this.endAttempt('cancelled')
       this.attempt = undefined
       const account = await this.account()
