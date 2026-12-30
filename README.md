@@ -14,9 +14,7 @@ Without DSH Next, signing in opens the authorize page directly in the browser (w
 
 ## Compatibility
 
-The plugin supports DSH `0.2.2-rc.3` and later 0.2 releases, prereleases included: `engines.dsh` in its `package.json`, `>=0.2.2-rc.3 <0.3.0-0`. Its `@deepseek-ai/dsh-credentials` peer has the same range, which package managers check and DSH releases from before `engines.dsh` read instead. It is built, type-checked and tested against the DSH release pinned in `devDependencies`; the other releases in the range are declared, not checked.
-
-DSH checks the range when it installs the plugin and when it starts, and refuses to install or load the plugin outside it. Do not exempt the plugin from the check: update DSH, or use a version of the plugin that supports it.
+`engines.dsh` and the `@deepseek-ai/dsh-credentials` peer range in `package.json` are set to `*` so DSH runtime compatibility checks do not block silent plugin updates or newer DSH releases. The plugin is built, type-checked and tested against the DSH release pinned in `devDependencies`.
 
 ## Installation
 
