@@ -23,9 +23,10 @@ const dshPackages = (dependencies: Record<string, string>) => Object.entries(dep
 const holds = (version: string, range: string | undefined) =>
   range !== undefined && range.trim() !== '' && satisfies(version, range, { includePrerelease: true })
 
-it('declares the DSH releases it supports in engines.dsh, which DSH reads alone', () => {
-  const releases = ['0.2.2-rc.2', '0.2.2-rc.3', '0.2.2', '0.2.3-alpha.1', '0.2.9', '0.3.0-alpha.1', '0.3.0', '0.4.0-alpha.1', '0.4.0']
-  expect(releases.filter(version => holds(version, manifest.engines.dsh))).toEqual(['0.2.2-rc.3', '0.2.2', '0.2.3-alpha.1', '0.2.9', '0.3.0-alpha.1', '0.3.0'])
+it('keeps engines.dsh unrestricted ("*") so silent updates and future DSH releases are not blocked', () => {
+  expect(manifest.engines.dsh).toBe('*')
+  const releases = ['0.2.2-rc.2', '0.2.2-rc.3', '0.2.2', '0.2.3-alpha.1', '0.2.9', '0.3.0-alpha.1', '0.3.0', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0', '1.0.0']
+  expect(releases.filter(version => holds(version, manifest.engines.dsh))).toEqual(releases)
 })
 
 it('declares the same range in its DSH peers, for package managers and DSH releases that predate engines.dsh', () => {

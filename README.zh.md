@@ -14,9 +14,7 @@ DeepSeek Harness 的 Tokens Anywhere 插件。登录时可以选择国内站（`
 
 ## 版本兼容
 
-插件支持 DSH `0.2.2-rc.3` 及之后的 0.2.x 版本，包括预发布版本，以 `package.json` 里的 `engines.dsh` 为准：`>=0.2.2-rc.3 <0.3.0-0`。`@deepseek-ai/dsh-credentials` 的 peer 也写这个范围，供包管理器检查，不支持 `engines.dsh` 的早期 DSH 也改读它。插件针对 `devDependencies` 锁定的 DSH 版本构建、做类型检查和测试；范围内的其他版本只做声明，不在自动化检查中验证。
-
-DSH 在安装和启动时都会检查这个范围，不满足时拒绝安装或跳过加载。不要为本插件添加版本豁免；更新 DSH，或换用兼容的插件版本。
+`package.json` 中的 `engines.dsh` 与 `@deepseek-ai/dsh-credentials` peer 范围设为 `*`，不限制 DSH 核心版本上限，避免阻断静默热更新或新版 DSH 加载。插件针对 `devDependencies` 锁定的 DSH 版本构建、做类型检查和测试。
 
 ## 安装
 
